@@ -4,7 +4,7 @@ The per-table tests in test_silver.py read landing files and fake the bronze met
 tests run the real bronze job into Delta (twice, so bronze holds two snapshots) and build all
 silver tables with the silver job's own wiring (``jobs.silver``), so they catch what one table
 cannot:
-- the wiring: which input goes where (e.g. ALL users, not silver users, for the two flags),
+- the wiring: which input goes where (e.g. ALL users, not silver users, for is_orphan),
 - latest_snapshot on real Delta data with more than one snapshot,
 - the join keys between silver tables: same names' meaning and same types (the matching join
   in Session 4 relies on them),
@@ -32,9 +32,8 @@ TS = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 def build_silver(spark, bronze):
     """Every silver table from bronze Delta, wired exactly as the silver job wires them."""
     tables = silver_job.build_snapshot_tables(spark, bronze)
-    all_users = silver_job.read_all_users(spark, bronze)
     events = io.read_delta(spark, io.table_target(bronze, "traffic_logs"))
-    tables["traffic_events"] = traffic_events(events, all_users)
+    tables["traffic_events"] = traffic_events(events)
     return tables
 
 
@@ -185,13 +184,8 @@ def test_foreign_keys_hold_on_clean_rows(silver):
     assert _missing(rules, ["app_sys_id"], silver["apps"], ["sys_id"]).count() == 0
 
 
-def test_flags_wired_with_all_users(silver):
-    """Exactly the planted bad rows are flagged; with silver users there would be many more."""
-    events = silver["traffic_events"].where(~F.col("is_corrupt"))
-    ghosts = events.where(F.col("user_email").startswith("ghost"))
-    assert ghosts.count() > 0
-    assert events.where("is_unknown_user").count() == ghosts.count()
-
+def test_orphans_flagged_with_all_users(silver):
+    """Exactly the planted orphans are flagged; with silver users there would be many more."""
     members = silver["group_members"]
     planted = members.where(
         F.col("group_id").contains("-missing-") | F.col("member_id").contains("-missing-")
@@ -244,6 +238,16 @@ def test_matching_strategies_give_identical_rows(silver):
 
     naive.unpersist()
     binned.unpersist()
+
+
+def test_unknown_user_events_stay_in_silver_and_match_nothing(silver):
+    """Planted ghost emails: kept in silver (no users join there), dropped by matching."""
+    events = silver["traffic_events"]
+    ghosts = events.where(F.col("user_email").startswith("ghost"))
+    assert ghosts.where(~F.col("is_corrupt")).count() > 0
+
+    ghost_matches = _matches(silver, "binned").join(ghosts.select("event_id"), "event_id")
+    assert ghost_matches.count() == 0
 
 
 def test_matches_are_unique_per_event_and_rule(silver):

@@ -162,13 +162,45 @@ matching 91.7 s and 91.2 s (2.3 GB, at least 2.7 GB left free).
   `spark.eventLog.compress=false` to read it without a History Server); `docs/spark-ui.md`.
 - Broadcast joins trade memory for speed; for big tables, a hint pins the decision in code.
 
+### 3. Silver MERGE: rows rewritten to change nothing
+
+`traffic_events` is merged on `event_id` (`jobs.silver`, architecture.md §4): a new event is
+inserted, an existing one replaced only by a better copy. Measured on SMALL locally (this WSL2
+machine, 4 cores, 2 GB driver heap): silver backfill Jan–Nov 2025, then daily runs of Dec 1–3,
+then Dec 3 again. Numbers from `DESCRIBE HISTORY` (`operationMetrics`).
+
+#### Before: unpartitioned table
+
+| MERGE | Source rows | Matched (retries) | Inserted | Updated | Rows copied | Files removed / added | Time |
+|---|---|---|---|---|---|---|---|
+| Backfill Jan–Nov | 869,065 | 0 | 869,065 | 0 | 0 | 0 / 5 | 103 s (incl. snapshot tables) |
+| Daily 12-01 | 2,640 | 4 | 2,636 | 0 | **489,299** | 3 / 5 | 12.4 s |
+| Daily 12-02 | 2,658 | 7 | 2,651 | 0 | **437,176** | 4 / 5 | 9.7 s |
+| Daily 12-03 | 2,605 | 8 | 2,597 | 0 | **276,011** | 3 / 5 | 9.0 s |
+| Re-run 12-03 | 2,605 | 2,605 | 0 | 0 | **278,608** | 5 / 5 | 7.0 s |
+
+**Why.** Delta's MERGE first finds the *touched* files: those holding a row that satisfies the
+`ON` condition. It rewrites each of them whole (the unchanged rows are "copied"), even when the
+`WHEN MATCHED` condition then turns out false for every row. Checked on a 2-file toy table:
+re-merging the same rows removed and re-added the file holding them and left the other file
+alone. Without partitioning, the table is ~10 large files mixing months, so a handful of retried
+events from last week drags in files of ~100k–170k rows each: about half the table rewritten
+per daily run, to change nothing. The target is also scanned in full to find the matches.
+
+**Not the fix: insert-only.** With only `WHEN NOT MATCHED THEN INSERT`, a re-run commits nothing
+at all (no new version), but the first copy of an event would win forever (a corrupt copy is
+never replaced, and the result depends on run order). Rejected for correctness.
+
+**After:** partitioning by `event_date` + a pruning predicate in the `ON` condition (next step
+of Session 5). Expected: only the files of the few dates a batch touches are read and rewritten.
+
 ### Other observations
 
 - **`latest_snapshot` costs nothing at scan time on Delta.** Its "one-row max `batch_date`" side
   appears as a `LocalTableScan` in the plan: Delta answers the `max` from its transaction log
   statistics, so no Parquet file is read for it.
-- **Flag-then-filter is free.** Silver flags rows with left joins (`is_unknown_user`,
-  `is_orphan`, `has_resolution`); matching then filters on those flags. The optimizer turns each
+- **Flag-then-filter is free.** Silver flags rows with left joins (`is_orphan`,
+  `has_resolution`); matching then filters on those flags. The optimizer turns each
   *left join + filter on the match* into an inner join, so flagging adds no extra cost here.
 - **Large broadcast (resolved).** The membership semi-join broadcast all memberships
   (1,986,735 rows, 320 MiB as reported by the UI at SMALL). It is now a sort-merge join; see

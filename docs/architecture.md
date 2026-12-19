@@ -211,7 +211,7 @@ flowchart LR
   | `group_members` | bronze `ad_group_membership`, silver `ad_groups`, all users | `(group_id, member_id)` | `member_type = MEMBER_TYPE_USER` | `is_corrupt`, `is_orphan` |
   | `resolution_states` | bronze `resource_resolution` | (resource, state, IP range) | – | `ip_range_valid`, `period_valid` |
   | `rule_access` | silver `vpn_rules`, silver `resolution_states` | (rule, state, IP range) | – | `has_resolution`; carries `port_spec_valid`, `ip_range_valid`, `period_valid`, `is_corrupt` |
-  | `traffic_events` | bronze `traffic_logs` slice, all users | event (`event_id`) | `action = ACTION_ALLOW` | `is_corrupt`, `is_unknown_user` |
+  | `traffic_events` | bronze `traffic_logs` slice | event (`event_id`) | `action = ACTION_ALLOW` | `is_corrupt` |
 
   Conventions shared by every table:
   - **Parsed value under the plain name, bronze value as `<name>_raw`** (`user_email` /
@@ -222,12 +222,15 @@ flowchart LR
     columns, so `status = 1` or `action = 'ALLOW'` alone would drop it silently.
   - **Flags are strictly boolean** (`coalesce(…, false)`), never null, so `where(~flag)` finds
     every bad row. Nothing is dropped for being invalid; the caller decides.
-  - **"All users" for `is_orphan` and `is_unknown_user`:** every user in the latest snapshot,
-    any status. A disabled user exists; only matching and gold restrict to active users (silver
-    `users`). On TINY data, using active users only would flag 292 orphans instead of 10 and
-    588 unknown-user events instead of 55.
-  - **Dedup:** `traffic_events` ranks copies of an `event_id` explicitly (clean first, then
-    earliest batch, then file), so a re-run keeps the same copy. `group_members` uses
+  - **"All users" for `is_orphan`:** every user in the latest snapshot, any status. A disabled
+    user exists; only matching and gold restrict to active users (silver `users`). On TINY
+    data, using active users only would flag 292 orphans instead of 10.
+  - **No "unknown user" flag on events:** `traffic_events` depends on its bronze slice only.
+    Matching's inner join on users drops events whose email no user has. A stored flag would be
+    computed against the users of the day the event was written, so a rebuild and a series of
+    daily merges could disagree.
+  - **Dedup:** `traffic_events` ranks copies of an `event_id` explicitly (`EVENT_COPY_RANK`:
+    clean first, then earliest batch, then file), so a re-run keeps the same copy. `group_members` uses
     `dropDuplicates` on `(group_id, member_id, _corrupt_record)`: within one snapshot the
     copies are identical, and the corrupt-record key keeps clean and corrupt copies apart.
   - Metadata columns (`source_file`, `batch_date`, `ingest_ts`) stay last; `rule_access` is
@@ -236,15 +239,38 @@ flowchart LR
   `rule_access` multiplies rows on purpose (every state and range of a rule's resource); it is
   the input of the matching join. Lookups (`ad_groups`, all users) are made `distinct()` before
   a left join so they can only flag rows, never multiply them.
-  **Not built yet (Session 5):** the silver job writing these tables, `MERGE` on `event_id`
-  across batches, partitioning by `event_date`, `pipeline_runs`.
+
+  **The silver job** (`netusage.jobs.silver`, `python -m netusage.jobs.silver --start … --end …`)
+  writes them, for the bronze batches `start <= batch_date <= end`:
+  - **Snapshot tables** (all but `traffic_events`): rebuilt from the newest bronze snapshot and
+    overwritten, one Delta commit per table (`io.overwrite_delta`, no `overwriteSchema`: a
+    changed schema fails the write). `build_snapshot_tables` is the one place that wires inputs
+    to transforms; the integration tests use it too.
+  - **`traffic_events`: `MERGE` on `event_id`** (`io.merge_delta`). A new event is inserted. An
+    event already in silver (a retry delivered in a later batch, or the same batch re-run) is
+    replaced only by a *better* copy: `struct(s.is_corrupt, s.batch_date, s.source_file) <
+    struct(t.…)`, the same ranking as the dedup within a slice. So the table does not depend on
+    the order batches are run in (daily runs, a backfill and daily runs in reverse order give the
+    same table), and re-running a batch inserts and updates nothing. A late event is a new
+    `event_id` in a later batch: inserted with its own `event_date`.
+  - **`traffic_events_quarantine`:** events with no `event_id` (no key to merge on; inserting
+    them on every run would duplicate them), replaced by `batch_date` like bronze.
+  - The tables are written one by one: a run that fails halfway leaves a mix of old and new
+    tables until it is re-run.
+
+  **On SMALL (local):** backfill Jan–Nov 103 s (869,065 events), then daily runs of 9–12 s
+  (~2,600 events each); re-running 2025-12-03 inserted 0 and updated 0, no duplicate
+  `event_id`, 8,720 late events stored under an earlier `event_date`. **Cost:** a MERGE rewrites
+  every file holding a matched row, even when nothing changes. Unpartitioned, a daily run with
+  4 matched rows copied 489,299 rows (`docs/optimization-notes.md` §3).
+  **Not built yet (Session 5):** partitioning by `event_date`, `pipeline_runs`.
 - **Matching:** each log ↔ every rule whose resolved IP range contains the destination IP
   **at the event's instant**, whose port range contains the port, same protocol, and whose group
   contains the user. Resolution validity is instant-granular with UTC half-open intervals
   `[first_seen, last_seen)`; the full predicate is in §3 "Matching join path".
   Pure transform `netusage.transforms.matching.match_rules` → `rule_matches`, one row per
   `(event_id, rule_sys_id)`. **Usable rows** are decided here, in one place: events that are
-  not corrupt, not unknown-user and have an `event_id`; `rule_access` rows with
+  not corrupt and have an `event_id` (unknown users are dropped by the users join); `rule_access` rows with
   `has_resolution`, `port_spec_valid`, `ip_range_valid` and `period_valid` true and not corrupt;
   memberships, users and groups that are not corrupt (memberships not orphan). Only active
   users (silver `users`) can match. The range predicate is `grants_event()`, shared with any
@@ -323,8 +349,15 @@ flowchart LR
 - Silver integration (`tests/test_silver_integration.py`): the real bronze job writes Delta
   twice (backfill + daily run, so two snapshots), then every silver table is built in job order.
   Checks: newest snapshot only, every bronze day present, join-key types between silver tables
-  (the columns the matching join compares), foreign keys on clean rows, flags wired with all
-  users, and a rebuild from the same bronze gives identical tables.
+  (the columns the matching join compares), foreign keys on clean rows, orphans flagged with all
+  users, unknown-user events kept in silver but never matched, and a rebuild from the same
+  bronze gives identical tables.
+- Silver job (`tests/test_silver_job.py`): what lands in Delta. Snapshot tables equal their
+  transforms; a schema change is refused. Events on TINY: a backfill equals the transform on all
+  of bronze, five daily runs (forward and in reverse order) equal the backfill, and a full re-run
+  inserts and updates nothing (a guard checks TINY has cross-batch duplicates). Hand-built cases:
+  a retry stored once, a later clean copy replaces a corrupt one, an earlier batch run late still
+  wins, id-less events quarantined once.
 - Matching (`tests/test_matching.py`): hand-built silver inputs where the defaults form one
   matching event and each test changes one thing: inclusive port/IP edges, the half-open period
   (at `first_seen` matches, at `last_seen` does not), point-in-time state choice, every rule
@@ -378,13 +411,22 @@ Until that directory exists, decisions are recorded inline here:
   `vpn_rules` too (`port_raw`, `protocol_raw`). See §4.
 - **Business filters keep corrupt rows** (`filter | is_corrupt`) in `users`, `vpn_rules`,
   `group_members` and `traffic_events`. See §4.
-- **Orphan memberships and unknown users are flagged, not dropped,** against all users of any
-  status; "inactive" is a business filter applied later, "unknown" is a data-quality fact.
-  See §4.
+- **Orphan memberships are flagged, not dropped,** against all users of any status; "inactive"
+  is a business filter applied later. See §4.
+- **Unknown users are decided by matching, not stored in silver** (Session 5): silver
+  `traffic_events` depends only on its bronze slice, so incremental merges and a full rebuild
+  give the same table. See §4.
+- **Silver events: `MERGE` on `event_id`, better copy wins** (Session 5): `replaceWhere` cannot
+  work (a batch writes into several `event_date`s, and a retry must not be stored twice), and
+  append would duplicate. The update condition reuses the dedup ranking, so the result does not
+  depend on run order. Trade-off accepted for now: a MERGE rewrites the files holding matched
+  rows even when it changes nothing; insert-only would avoid that but keep the first copy
+  forever. Id-less events go to a quarantine table. See §4.
+- **Snapshot tables are overwritten** whole on every run, without `overwriteSchema`. See §4.
 - **`rule_access` keeps rules without a resolution** (`has_resolution = false`) and carries the
   validity flags uncombined: the matching join decides in one place which rows are usable.
-- **Matching excludes flagged rows** (corrupt, unknown user, orphan, invalid port/IP/period,
-  no resolution) and matches active users only; it starts with a naive range join kept as the
+- **Matching excludes flagged rows** (corrupt, orphan, invalid port/IP/period, no resolution)
+  and matches active users only (which also drops unknown users); it starts with a naive range join kept as the
   reference for the binned version. See §4.
 - **Binned range join is the default; naive stays as the reference.** Bucket size
   `MATCH_IP_BUCKET_BITS = 8` (/24): every generated range fits in one block, so nothing is

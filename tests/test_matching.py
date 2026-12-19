@@ -42,7 +42,7 @@ DOMAIN = "corp.example"
 EVENTS = (
     "event_id string, event_ts timestamp, event_date date, user_email string, "
     "destination_ip long, destination_port int, protocol string, "
-    "is_corrupt boolean, is_unknown_user boolean"
+    "is_corrupt boolean"
 )
 ACCESS = (
     "rule_sys_id string, app_sys_id string, ad_group_name string, ad_group_domain string, "
@@ -63,11 +63,10 @@ def _event(
     port=443,
     protocol="TCP",
     is_corrupt=False,
-    is_unknown_user=False,
 ):
     """A silver traffic_events row; event_date follows ts (UTC)."""
     event_date = ts.date() if ts else None
-    return (event_id, ts, event_date, email, ip, port, protocol, is_corrupt, is_unknown_user)
+    return (event_id, ts, event_date, email, ip, port, protocol, is_corrupt)
 
 
 def _access(
@@ -302,6 +301,11 @@ def test_match_inactive_user_is_not_in_silver_users(match):
     assert _pairs(match(users=users)) == set()
 
 
+def test_match_unknown_user_matches_nothing(match):
+    """An email no user has: silver keeps the event (no flag), the users join drops it."""
+    assert _pairs(match(events=[_event(email="ghost00000001@corp.example")])) == set()
+
+
 def test_match_other_member_of_the_group_does_not_grant_alice(match):
     users = [("u1", ALICE, False), ("u2", "bob@corp.example", False)]
     members = [("g1", "u2", False, False)]  # bob is in the group, alice is not
@@ -331,7 +335,6 @@ def test_match_unusable_rule_access_rows_are_excluded(match, flag):
     "event",
     [
         _event(is_corrupt=True),
-        _event(is_unknown_user=True),
         _event(event_id=None),
     ],
 )

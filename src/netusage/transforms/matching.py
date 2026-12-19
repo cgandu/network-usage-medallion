@@ -48,8 +48,13 @@ def _usable_events(events: DataFrame) -> DataFrame:
     Rows with a null IP, port, protocol or timestamp need no filter of their own: a comparison
     with null is never true, so they cannot satisfy the join condition. A null ``event_id``
     is excluded explicitly because the output is deduplicated on it.
+
+    Events of unknown users (an email no user has) need no filter either: step 1 of
+    ``match_rules`` is an inner join on users, which drops them, together with the events of
+    disabled users. Silver stores no "unknown user" flag, so the decision uses the users of
+    this run, the same for a daily run and a rebuild.
     """
-    usable = ~F.col("is_corrupt") & ~F.col("is_unknown_user") & F.col("event_id").isNotNull()
+    usable = ~F.col("is_corrupt") & F.col("event_id").isNotNull()
     return events.where(usable).select(
         "event_id",
         "event_ts",

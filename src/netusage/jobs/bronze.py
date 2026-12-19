@@ -28,12 +28,6 @@ from netusage.transforms.bronze import add_ingest_metadata, audit_counts
 AUDIT_TABLE = "ingest_audit"
 
 
-def _date_range(start: date, end: date) -> str:
-    """A replaceWhere condition. Dates are ``date`` objects, so the literal is always ISO."""
-    col = io.BATCH_COLUMN
-    return f"{col} >= '{start.isoformat()}' AND {col} <= '{end.isoformat()}'"
-
-
 def ingest_traffic(
     spark: SparkSession,
     landing_root: str | Path,
@@ -44,7 +38,7 @@ def ingest_traffic(
 ) -> str:
     """Replace the traffic batches in ``[start, end]``. Returns the replaced condition."""
     df = add_ingest_metadata(io.read_traffic_batches(spark, landing_root, start, end), ingest_ts)
-    condition = _date_range(start, end)
+    condition = io.batch_range(start, end)
     io.replace_delta(df, io.table_target(bronze, io.EVENT_ENTITY), condition)
     return condition
 
@@ -59,7 +53,7 @@ def ingest_snapshot(
 ) -> str:
     """Replace the ``batch_date`` snapshot of one entity. Returns the replaced condition."""
     df = add_ingest_metadata(io.read_landing(spark, landing_root, entity), ingest_ts, batch_date)
-    condition = _date_range(batch_date, batch_date)
+    condition = io.batch_range(batch_date, batch_date)
     io.replace_delta(df, io.table_target(bronze, entity), condition)
     return condition
 

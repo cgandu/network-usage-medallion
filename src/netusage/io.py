@@ -7,6 +7,7 @@ files and every Delta read/write goes through this module.
 from datetime import date
 from pathlib import Path
 
+from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, StructField, StructType
@@ -181,6 +182,47 @@ def replace_delta(df: DataFrame, target: str, condition: str) -> None:
         writer.save(target)
     else:
         writer.saveAsTable(target)
+
+
+def batch_range(start: date, end: date) -> str:
+    """A SQL condition selecting ``start <= batch_date <= end`` (both ``date``: always ISO)."""
+    return f"{BATCH_COLUMN} >= '{start.isoformat()}' AND {BATCH_COLUMN} <= '{end.isoformat()}'"
+
+
+def merge_delta(df: DataFrame, target: str, on: str, update_when: str) -> dict[str, int]:
+    """Upsert ``df`` into a Delta table (``MERGE``), creating the table on the first call.
+
+    In SQL, with ``t`` the table and ``s`` the rows of ``df``::
+
+        MERGE INTO target t USING df s ON <on>
+        WHEN MATCHED AND <update_when> THEN UPDATE SET *   -- replace the row with the new one
+        WHEN NOT MATCHED THEN INSERT *                     -- a key not in the table yet
+
+    A matched row that fails ``update_when`` is left as it is. Re-merging the same rows (with an
+    ``update_when`` that is false for equal rows) inserts and updates nothing; Delta still
+    rewrites the files holding the matched rows and commits a new version
+    (``numTargetRowsCopied`` in ``DESCRIBE HISTORY``).
+
+    ``df`` must have at most one row per key: Delta fails the MERGE if two source rows match
+    the same table row. Returns ``num_inserted_rows`` and ``num_updated_rows``.
+    """
+    spark = df.sparkSession
+    if _is_path(target):
+        DeltaTable.createIfNotExists(spark).location(target).addColumns(df.schema).execute()
+        table = DeltaTable.forPath(spark, target)
+    else:
+        DeltaTable.createIfNotExists(spark).tableName(target).addColumns(df.schema).execute()
+        table = DeltaTable.forName(spark, target)
+
+    metrics = (
+        table.alias("t")
+        .merge(df.alias("s"), on)
+        .whenMatchedUpdateAll(condition=update_when)
+        .whenNotMatchedInsertAll()
+        .execute()
+        .first()
+    )
+    return {k: metrics[k] for k in ("num_inserted_rows", "num_updated_rows")}
 
 
 def overwrite_delta(df: DataFrame, target: str) -> None:

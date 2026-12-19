@@ -204,14 +204,18 @@ def latest_snapshot(bronze: DataFrame) -> DataFrame:
     return latest.select(*bronze.columns)
 
 
-def traffic_events(bronze: DataFrame, all_users: DataFrame) -> DataFrame:
-    """Build silver traffic events from a slice of bronze ``traffic_logs``.
+# Which copy of a duplicated event wins, best first: a clean copy beats a corrupt one, then the
+# earliest batch, then the file name as a tie-break. Used by the dedup within a slice
+# (traffic_events) and by the MERGE across batches (jobs.silver), so both pick the same copy.
+# source_file sorts byte by byte ("part-10" < "part-9"): stable, not meaningful, and that is all a
+# tie-break needs. Known gap: two copies in the SAME file tie on every key, so Spark may keep
+# either one. Harmless here (the generator writes one file per batch and its copies are
+# identical); real data would need a per-row key. Parked in docs/later.md.
+EVENT_COPY_RANK = ("is_corrupt", BATCH_COLUMN, SOURCE_COLUMN)
 
-    Inputs:
-    - ``bronze``: a slice of bronze ``traffic_logs`` (the rows transformed).
-    - ``all_users``: EVERY user in the directory, active or not, e.g. ``latest_snapshot`` of
-      bronze ``users`` (only ``email`` is used). Not silver ``users``: a disabled user's event
-      comes from a real person, so it is not an unknown user.
+
+def traffic_events(bronze: DataFrame) -> DataFrame:
+    """Build silver traffic events from a slice of bronze ``traffic_logs``.
 
     Steps, in order:
     1. Keep ALLOW events only (a business filter, not a validity check). Corrupt rows are kept
@@ -220,11 +224,12 @@ def traffic_events(bronze: DataFrame, all_users: DataFrame) -> DataFrame:
     2. One ``select``: keep every bronze column and add the parsed ones next to their source
        (invalid values become null; the raw string stays so they can be diagnosed).
     3. Flag rows Spark could not parse: ``is_corrupt``. They are kept, not dropped.
-    4. Remove duplicate ``event_id`` within this slice, keeping one copy deterministically.
-       Duplicates against events already in silver are the MERGE's job, not this function's.
-    5. Flag ``is_unknown_user``: the normalized ``user_email`` matches no user in ``all_users``
-       (normalized with the same ``normalize_email``). Flagged, not dropped. A null email
-       matches nothing, so it is flagged too.
+    4. Remove duplicate ``event_id`` within this slice, keeping the best copy
+       (``EVENT_COPY_RANK``). Duplicates against events already in silver are the MERGE's job.
+
+    Depends on the slice only, not on users: whether the event's user exists is decided by
+    matching (an inner join on users). A flag stored here would be computed against the users of
+    the day the event was written, so a full rebuild and a run of daily merges could disagree.
     """
     allowed = bronze.where((F.col("action") == C.ACTION_ALLOW) | _is_corrupt())
 
@@ -253,38 +258,12 @@ def traffic_events(bronze: DataFrame, all_users: DataFrame) -> DataFrame:
     )
 
     # Which copy survives must not depend on how Spark happens to order the rows, or re-running
-    # the same slice could store a different copy (a different source_file). So rank explicitly:
-    # a clean copy beats a corrupt one, then the earliest batch, then the file name as tie-break.
-    # source_file sorts byte by byte ("part-10" < "part-9"): stable, not meaningful, and that is
-    # all a tie-break needs. Known gap: two copies in the SAME file tie on every key, so Spark may
-    # keep either one. Harmless here (the generator writes one file per batch and its copies are
-    # identical); real data would need a per-row key. Parked in docs/later.md.
-    first_copy = Window.partitionBy("event_id").orderBy(
-        F.col("is_corrupt").asc(), F.col(BATCH_COLUMN).asc(), F.col(SOURCE_COLUMN).asc()
-    )
+    # the same slice could store a different copy (a different source_file). So rank explicitly.
+    first_copy = Window.partitionBy("event_id").orderBy(*[F.col(c).asc() for c in EVENT_COPY_RANK])
     ranked = parsed.withColumn("_copy", F.row_number().over(first_copy))
     # partitionBy puts every null event_id in ONE group; without the isNull branch, all rows
     # missing an id would collapse into a single row. Keep them all: they are not duplicates.
-    deduped = ranked.where((F.col("_copy") == 1) | F.col("event_id").isNull()).drop("_copy")
-
-    # Same pattern as is_orphan in group_members: a left join keeps every event and adds a marker
-    # that is null when no user has this email. distinct() prevents fan-out (one email twice in
-    # the directory would otherwise duplicate the event). Join after dedup: fewer rows to join.
-    known_emails = (
-        all_users.select(normalize_email("email").alias("user_email"))
-        .distinct()
-        .withColumn("_user_found", F.lit(True))
-    )
-    flagged = deduped.join(known_emails, "user_email", "left")
-
-    # Joining on a column NAME moves user_email to the front (seen in latest_snapshot), so select
-    # the order explicitly: the data columns, the new flag, then the metadata columns last.
-    metadata = [SOURCE_COLUMN, BATCH_COLUMN, "ingest_ts"]
-    return flagged.select(
-        *[c for c in deduped.columns if c not in metadata],
-        F.col("_user_found").isNull().alias("is_unknown_user"),
-        *metadata,
-    )
+    return ranked.where((F.col("_copy") == 1) | F.col("event_id").isNull()).drop("_copy")
 
 
 def users(bronze: DataFrame) -> DataFrame:
