@@ -2,7 +2,8 @@
 
 The per-table tests in test_silver.py read landing files and fake the bronze metadata. These
 tests run the real bronze job into Delta (twice, so bronze holds two snapshots) and build all
-silver tables in the order the silver job will, so they catch what one table cannot:
+silver tables with the silver job's own wiring (``jobs.silver``), so they catch what one table
+cannot:
 - the wiring: which input goes where (e.g. ALL users, not silver users, for the two flags),
 - latest_snapshot on real Delta data with more than one snapshot,
 - the join keys between silver tables: same names' meaning and same types (the matching join
@@ -21,44 +22,20 @@ from pyspark.sql import functions as F
 from netusage import config as C
 from netusage import io
 from netusage.jobs import bronze as job
+from netusage.jobs import silver as silver_job
 from netusage.transforms.matching import match_rules
-from netusage.transforms.silver import (
-    ad_groups,
-    apps,
-    group_members,
-    latest_snapshot,
-    resolution_states,
-    rule_access,
-    traffic_events,
-    users,
-    vpn_rules,
-)
+from netusage.transforms.silver import traffic_events
 
 TS = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 def build_silver(spark, bronze):
-    """Every silver table from bronze Delta, in the order the silver job will build them."""
-
-    def read(entity):
-        return io.read_delta(spark, io.table_target(bronze, entity))
-
-    # Every user, any status: decides is_orphan and is_unknown_user. Silver users() keeps
-    # active users only, so it must NOT be used for those two flags.
-    all_users = latest_snapshot(read("users"))
-    groups = ad_groups(read("ad_group"))
-    rules = vpn_rules(read("vpn_rules"))
-    states = resolution_states(read("resource_resolution"))
-    return {
-        "users": users(read("users")),
-        "apps": apps(read("apps")),
-        "ad_groups": groups,
-        "vpn_rules": rules,
-        "group_members": group_members(read("ad_group_membership"), groups, all_users),
-        "resolution_states": states,
-        "rule_access": rule_access(rules, states),
-        "traffic_events": traffic_events(read("traffic_logs"), all_users),
-    }
+    """Every silver table from bronze Delta, wired exactly as the silver job wires them."""
+    tables = silver_job.build_snapshot_tables(spark, bronze)
+    all_users = silver_job.read_all_users(spark, bronze)
+    events = io.read_delta(spark, io.table_target(bronze, "traffic_logs"))
+    tables["traffic_events"] = traffic_events(events, all_users)
+    return tables
 
 
 @pytest.fixture(scope="module")

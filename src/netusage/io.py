@@ -183,6 +183,24 @@ def replace_delta(df: DataFrame, target: str, condition: str) -> None:
         writer.saveAsTable(target)
 
 
+def overwrite_delta(df: DataFrame, target: str) -> None:
+    """Replace the whole table with the rows of ``df``, in one Delta commit.
+
+    For tables rebuilt from scratch on every run (the silver snapshot tables). Readers see the
+    old version or the new one, never a mix, and the old version stays readable (time travel)
+    until it is vacuumed. Creates the table on the first write.
+
+    ``overwriteSchema`` is deliberately not set: if ``df`` has different columns or types than
+    the existing table, Delta fails the write instead of silently replacing the schema. After an
+    intended schema change, drop the table (or delete its folder locally) and re-run.
+    """
+    writer = df.write.format("delta").mode("overwrite")
+    if _is_path(target):
+        writer.save(target)
+    else:
+        writer.saveAsTable(target)
+
+
 def corrupt_rows(df: DataFrame) -> DataFrame:
     """Filter a landing read down to rows Spark could not parse.
 

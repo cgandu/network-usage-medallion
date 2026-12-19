@@ -147,3 +147,4 @@ LANDING_VOLUME_PATH = f"/Volumes/{CATALOG}/landing/raw"
 LOCAL_DATA_PATH = Path(__file__).resolve().parents[2] / "data"
 LOCAL_LANDING_PATH = LOCAL_DATA_PATH / "landing"
 LOCAL_BRONZE_PATH = LOCAL_DATA_PATH / "bronze"  # one Delta folder per table (no catalog locally)
+LOCAL_SILVER_PATH = LOCAL_DATA_PATH / "silver"
